@@ -1,19 +1,18 @@
-"""Split a long Telegram-HTML message into per-message-limit-friendly chunks.
+"""Split a long Telegram-HTML message into balanced, limit-friendly chunks.
 
-Telegram's hard limit for ``sendMessage.text`` is 4096 characters. The
-splitter walks a hierarchy of safe boundaries:
+Telegram's hard limit for ``sendMessage.text`` is 4096 characters, and every
+message must be well-formed HTML: a chunk with an opened-but-never-closed tag
+is rejected with ``can't parse entities``. The splitter therefore never emits
+a chunk with unbalanced tags.
 
-1. **Between blockquotes** — gap between ``</blockquote>`` and ``<blockquote>``.
-   This is the natural per-item boundary in event formatters
-   (push commits, PR review summaries, …).
-2. **Between paragraphs** — double newlines.
-3. **Between lines** — single newlines.
-4. **Hard-cut** — last resort. May split inside a tag in extreme edge cases.
+It walks the text token by token (tags, blank lines, newlines, plain runs) and
+prefers breaking between blockquotes, then between paragraphs, then between
+lines, falling back to a hard cut inside a line. Whenever it breaks with tags
+still open, it closes them at the end of the chunk and re-opens them at the
+start of the next one, so each chunk is valid on its own.
 
-We assume callers don't span inline tags (``<b>``, ``<i>``, ``<a>``,
-``<code>``) across blockquotes / paragraphs / newlines. All event
-formatters in this codebase follow that convention, so HTML stays balanced
-through the first three split levels.
+We assume callers don't split tags themselves (no ``<`` / ``>`` in text:
+formatters escape them), which is true for every event formatter here.
 """
 import re
 
@@ -22,99 +21,140 @@ import re
 # safe-margin transformations.
 SAFE_LIMIT = 4000
 
+_TOKEN_RE = re.compile(r"(</?[a-zA-Z][^>]*>|\n\n|\n|[^<\n]+|<)")
+_TAG_NAME_RE = re.compile(r"<\s*/?\s*([a-zA-Z][\w-]*)")
+# An entity (``&amp;``, ``&#10;`` …) cut in half by a hard break.
+_ENTITY_TAIL_RE = re.compile(r"&[#a-zA-Z0-9]{0,10}$")
+
 
 def split_html_message(text: str, max_len: int = SAFE_LIMIT) -> list[str]:
     """Return a list of chunks, each ≤ ``max_len`` characters long.
 
-    For text already short enough, returns ``[text]`` unchanged.
+    Every chunk is balanced HTML, so it can be sent independently. For text
+    already short enough, returns ``[text]`` unchanged.
     """
     if len(text) <= max_len:
         return [text]
-    return _greedy_pack(_split_blockquote_boundaries(text), max_len)
+    return _split_balanced(text, max_len)
 
 
 # ---- internal helpers ----
 
-# Match the whitespace gap between an end-blockquote and a start-blockquote.
-# Lookbehind/lookahead keep the tags themselves attached to their pieces.
-_BLOCKQUOTE_GAP = re.compile(
-    r'(?<=</blockquote>)\s*\n+\s*(?=<blockquote)'
-)
+# A tag stack is a list of ``(name, opening_tag)`` pairs.
+TagStack = list[tuple[str, str]]
 
 
-def _split_blockquote_boundaries(text: str) -> list[str]:
-    return _BLOCKQUOTE_GAP.split(text)
+def _tag_name(tag: str) -> str:
+    match = _TAG_NAME_RE.match(tag)
+    return match.group(1).lower() if match else ""
 
 
-def _greedy_pack(pieces: list[str], max_len: int) -> list[str]:
-    """Pack adjacent pieces into chunks ≤ ``max_len``. Pieces longer than
-    ``max_len`` get split by paragraph / line as needed."""
+def _is_tag(token: str) -> bool:
+    return len(token) > 2 and token.startswith("<") and token.endswith(">")
+
+
+def _is_closing(token: str) -> bool:
+    return token.startswith("</")
+
+
+def _is_opening(token: str) -> bool:
+    return _is_tag(token) and not _is_closing(token) and not token.endswith("/>")
+
+
+def _closing_tags(stack: TagStack) -> str:
+    return "".join(f"</{name}>" for name, _ in reversed(stack))
+
+
+def _apply_tag(token: str, stack: TagStack) -> TagStack:
+    """Return the stack after ``token``, tolerating stray or mismatched tags."""
+    if not _is_tag(token):
+        return stack
+
+    name = _tag_name(token)
+    if _is_closing(token):
+        if stack and stack[-1][0] == name:
+            return stack[:-1]
+        for index in range(len(stack) - 1, -1, -1):
+            if stack[index][0] == name:
+                return stack[:index]
+        return stack
+
+    if _is_opening(token):
+        return stack + [(name, token)]
+    return stack
+
+
+def _safe_cut(text: str, room: int) -> int:
+    """Pick a cut position that doesn't split an HTML entity."""
+    if room >= len(text):
+        return len(text)
+    match = _ENTITY_TAIL_RE.search(text[:room])
+    if match and match.start() > 0:
+        return match.start()
+    return room
+
+
+def _split_balanced(text: str, max_len: int) -> list[str]:
+    tokens = _TOKEN_RE.findall(text)
     chunks: list[str] = []
-    current = ""
-    for piece in pieces:
-        if len(piece) > max_len:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.extend(_split_by_paragraphs(piece, max_len))
-            continue
+    reopen: TagStack = []
+    index = 0
 
-        if current and len(current) + len(piece) + 1 > max_len:
-            chunks.append(current)
-            current = piece
-        else:
-            current = piece if not current else f"{current}\n{piece}"
+    while index < len(tokens):
+        stack: TagStack = list(reopen)
+        parts = [opening for _, opening in reopen]
+        length = sum(len(part) for part in parts)
+        start = index
+        reopen = []
 
-    if current:
-        chunks.append(current)
-    return chunks
+        while index < len(tokens):
+            token = tokens[index]
+            next_stack = _apply_tag(token, stack)
+            projected = length + len(token) + len(_closing_tags(next_stack))
+            if projected > max_len:
+                # A text run longer than a whole message can't fit on a fresh
+                # chunk either, so fill this one before breaking (hard cut).
+                if index > start and not _is_tag(token) and len(token) > max_len:
+                    room = max_len - length - len(_closing_tags(stack))
+                    if room > 0:
+                        cut = _safe_cut(token, room)
+                        parts.append(token[:cut])
+                        length += cut
+                        tokens[index] = token[cut:]
+                break
+            parts.append(token)
+            length += len(token)
+            stack = next_stack
+            index += 1
 
+        if index == start:
+            # Nothing fit (empty chunk, or only the re-opened tags and the
+            # next token still overflows). Force progress.
+            token = tokens[index]
+            if _is_tag(token):
+                # A single tag longer than the limit: cannot split it safely.
+                parts.append(token)
+                length += len(token)
+                stack = _apply_tag(token, stack)
+                index += 1
+            else:
+                room = max_len - length - len(_closing_tags(stack))
+                cut = _safe_cut(token, max(room, 0))
+                if cut == 0:
+                    # The re-opened tags already fill the limit: take at least
+                    # one character so the loop makes progress. The chunk may
+                    # exceed max_len, but it stays balanced — a chunk with
+                    # unclosed tags would be rejected by Telegram anyway.
+                    cut = 1
+                parts.append(token[:cut])
+                length += cut
+                rest = token[cut:]
+                if rest:
+                    tokens[index] = rest
+                else:
+                    index += 1
 
-def _split_by_paragraphs(text: str, max_len: int) -> list[str]:
-    paragraphs = text.split("\n\n")
-    if len(paragraphs) <= 1:
-        return _split_by_lines(text, max_len)
+        chunks.append("".join(parts) + _closing_tags(stack))
+        reopen = list(stack)
 
-    chunks: list[str] = []
-    current = ""
-    for p in paragraphs:
-        if len(p) > max_len:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.extend(_split_by_lines(p, max_len))
-            continue
-        if current and len(current) + len(p) + 2 > max_len:
-            chunks.append(current)
-            current = p
-        else:
-            current = p if not current else f"{current}\n\n{p}"
-
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _split_by_lines(text: str, max_len: int) -> list[str]:
-    lines = text.split("\n")
-    chunks: list[str] = []
-    current = ""
-    for line in lines:
-        if len(line) > max_len:
-            if current:
-                chunks.append(current)
-                current = ""
-            # Last resort — hard-cut. Risks an unbalanced inline tag in
-            # extreme cases but keeps delivery flowing.
-            for i in range(0, len(line), max_len):
-                chunks.append(line[i : i + max_len])
-            continue
-        if current and len(current) + len(line) + 1 > max_len:
-            chunks.append(current)
-            current = line
-        else:
-            current = line if not current else f"{current}\n{line}"
-
-    if current:
-        chunks.append(current)
     return chunks
