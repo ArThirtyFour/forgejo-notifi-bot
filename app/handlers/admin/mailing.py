@@ -43,9 +43,7 @@ async def mail_handler(message: Message, bot: Bot, config: Config):
     sent_chats = 0
     for tg_id in recipients_users:
         try:
-            await bot.send_message(
-                chat_id=tg_id, text=text, disable_web_page_preview=True
-            )
+            await bot.send_message(chat_id=tg_id, text=text)
             sent_users += 1
         except TelegramAPIError:
             continue
@@ -55,7 +53,6 @@ async def mail_handler(message: Message, bot: Bot, config: Config):
             await bot.send_message(
                 chat_id=chat["id"],
                 text=text,
-                disable_web_page_preview=True,
                 message_thread_id=chat.get("topic", None) if chat.get("topic") else None,
             )
             sent_chats += 1

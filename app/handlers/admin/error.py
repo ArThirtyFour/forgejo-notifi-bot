@@ -71,7 +71,6 @@ async def error_handler(event: ErrorEvent, config: Config):
             f"<b>💻 Debug info:</b>\n"
             f"<blockquote>{html.escape(debug_info)}</blockquote>"
         ),
-        disable_web_page_preview=True,
     )
 
     logging.error(

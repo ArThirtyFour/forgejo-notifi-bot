@@ -8,8 +8,9 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.enums import ParseMode
+from aiogram.enums import ParseMode, UpdateType
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import LinkPreviewOptions
 from aiogram_dialog import setup_dialogs
 
 from app import db
@@ -23,12 +24,7 @@ from app.services.poller import poller_loop
 from app.webhook.main import dispatcher as webhook_dispatcher
 
 
-async def on_startup(dispatcher: Dispatcher, bot: Bot, config: Config):
-    register_middlewares(dp=dispatcher, config=config)
-
-    dispatcher.include_router(get_handlers_router())
-    setup_dialogs(dispatcher)
-
+async def on_startup(bot: Bot, config: Config):
     await setup_bot_commands(bot, config)
 
     await bot.delete_webhook(
@@ -38,7 +34,7 @@ async def on_startup(dispatcher: Dispatcher, bot: Bot, config: Config):
     tortoise_config = config.database.get_tortoise_config()
     await init_orm(tortoise_config)
 
-    # Start background Forgejo poller task
+
     asyncio.create_task(poller_loop(config))
 
     bot_info = await bot.get_me()
@@ -61,12 +57,10 @@ async def on_startup(dispatcher: Dispatcher, bot: Bot, config: Config):
     logging.info("Bot started!")
 
 
-async def on_shutdown(dispatcher: Dispatcher, bot: Bot, config: Config):
+async def on_shutdown(bot: Bot, config: Config):
     logging.info("Stopping bot...")
     await remove_bot_commands(bot, config)
     await bot.delete_webhook(drop_pending_updates=config.settings.drop_pending_updates)
-    await dispatcher.fsm.storage.close()
-    await bot.session.close()
     await close_orm()
 
 
@@ -82,22 +76,26 @@ async def run_bot(config: Config):
             config.api.bot_api_url, is_local=config.api.is_local
         )
     )
-    token = config.bot.token
-    bot_settings = {
-        "session": session,
-        "default": DefaultBotProperties(
+    bot = Bot(
+        token=config.bot.token,
+        session=session,
+        default=DefaultBotProperties(
             parse_mode=ParseMode.HTML,
-            link_preview_is_disabled=True,
+            link_preview=LinkPreviewOptions(is_disabled=True),
         ),
-    }
+    )
 
-    bot = Bot(token, **bot_settings)
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
+    register_middlewares(dp=dp, config=config)
+    dp.include_router(get_handlers_router())
+    setup_dialogs(dp)
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
-    await dp.start_polling(bot, config=config)  # type: ignore[arg-type]
+    used_updates = dp.resolve_used_update_types()
+    allowed_updates = [kind.value for kind in UpdateType if kind.value in used_updates]
+    await dp.start_polling(bot, config=config, allowed_updates=allowed_updates)
 
 
 def main():

@@ -92,7 +92,7 @@ async def _notify_owner_of_delivery_failure(
         "chat_id": user.telegram_id,
         "text": text,
         "parse_mode": "HTML",
-        "disable_web_page_preview": True,
+        "link_preview_options": {"is_disabled": True},
     }
     try:
         status, body = await _post_send(session, data)
@@ -142,7 +142,7 @@ async def _send_one_chunk(
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
-        "disable_web_page_preview": True,
+        "link_preview_options": {"is_disabled": True},
     }
     if topic_id:
         data["message_thread_id"] = topic_id
